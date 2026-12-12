@@ -295,16 +295,20 @@ element)* uses three independent signals, so we never fall back to a blanket exc
    dropped from its refs — otherwise "Poison Sting gains …" would self-link "Poison" on the Poison
    Sting card (the same shape as the Vampire Hunter's "Silvered Weapons" own-buff exclusion above).
 
-**Effects row (`card_effects`) = what the card *applies*, not every buff it names.** It is fed by
-`refs_for`'s `buff_sink`, and a buff class mentioned only as the argument of a lookup
-(`has_buff`, `get_buff`, `get_buff_stacks`, `remove_buffs`, or the class of an
-`isinstance`/`issubclass`) is kept out of the sink: `if self.owner.has_buff(Soulbound): return` in
-Mordred's `ForcedRespawn` (and the shared `RespawnAs`) is the transform declining to fire, and once
-gave a dozen bosses and respawners a false Soulbound chip. Items that grant immunity or consume a
-status (Cold Iron Heart's Fear, Shatter's Frozen) dropped out the same way. Those mentions still
-produce `refs`/`btips`, so prose like "[Poisoned] enemies take…" keeps its glossary link, and every
-mentioned buff is still constructed in the same order (the build is seeded; skipping a construction
-would shift later RNG-dependent stats). A class counts as applied if *any* scanned source applies it.
+**Effects row (`card_effects`): what the card applies, plus what its text refers to.** A buff class
+mentioned only as the argument of a lookup (`has_buff`, `get_buff`, `get_buff_stacks`,
+`remove_buffs`, or the class of an `isinstance`/`issubclass`) is sunk by `refs_for` flagged
+`_mention`. Stat tagging ignores those, and `_keep_mentioned_effects` (run in `main()` on the
+finished entries) keeps such a chip only when the card's own text names the buff. The rule is
+that a reader who meets "immune to [freeze]" or "[sleeping] enemies" can look the effect up, while
+`if self.owner.has_buff(Soulbound): return` in Mordred's `ForcedRespawn` (and the shared
+`RespawnAs`), which his text never mentions, gave a dozen bosses and respawners a false Soulbound
+chip. The text is matched by word stems, because the game writes keywords ([fear], [silence],
+soaked) where the buff is named Feared / Silenced / Soaked, with an alias table for irregular forms
+(freeze -> Frozen) and "the X buff" counting for a multi-word name (Amalgamate Slime's "base slime
+buff" = Slime Growth). The flag is removed before writing. Every mentioned buff is still constructed
+in the same order (the build is seeded; skipping a construction would shift later RNG-dependent
+stats). A class counts as applied if *any* scanned source applies it.
 
 A buff applied straight onto a unit the same function builds (`new_unit = self.spawner()` or
 `u = GoldDrake()`, then `u.apply_buff(X(...))`) is sunk with `on: [unit name]`, and the chip shows it

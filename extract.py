@@ -370,12 +370,16 @@ def card_effects(btips, applied, tooltip_buffs=()):
         if status(b, info):
             if info[0] not in configured.get(type(b), {info[0]}):
                 continue
-            metas.setdefault(info[0], dict(info[1]))
+            cur = metas.setdefault(info[0], dict(info[1]))
+            if "_mention" not in info[1]:
+                cur.pop("_mention", None)        # really applied somewhere: not mention-only
     for b, info, up in tooltip_buffs:
         if not status(b, info):
             continue
         name, meta = info
         cur = metas.get(name)
+        if cur is not None:
+            cur.pop("_mention", None)            # the game's own examine tooltip shows it
         if cur is None:
             metas[name] = dict(meta, **({"up": up} if up else {}))
         elif up is None:
@@ -390,6 +394,64 @@ def card_effects(btips, applied, tooltip_buffs=()):
                 su.append([up, meta["stack"]])
     btips.update(metas)
     return sorted(metas)
+
+# --- Mention-only effects ----------------------------------------------------
+# A buff the card's code only checks for (refs_for flags it `_mention`) keeps its
+# Effects chip when the card's text names it, so the reader can look up what
+# "immune to [freeze]" or "[sleeping] enemies" refers to; when the text never
+# names it (Mordred's has_buff(Soulbound)) the chip would only mislead. The game
+# writes statuses as keywords in several inflections ([fear], [silence],
+# [sleeping], soaked) while the buff is named Feared / Silenced / Sleep / Soaked,
+# so words are compared by their candidate stems, not exactly. Irregular forms
+# from the game's keyword families (RiftWizard3.tooltip_colors) are mapped first.
+_MENTION_ALIASES = {"freeze": "frozen", "freezes": "frozen", "freezing": "frozen",
+                    "petrify": "petrified", "petrifies": "petrified", "asleep": "sleep"}
+_MENTION_SUFFIXES = ("ing", "ed", "es", "th", "s", "d", "e")
+
+def _word_stems(w):
+    """A word plus every form one inflection suffix shorter (a doubled final
+    consonant collapsed too: stunned -> stun), never under 3 letters."""
+    w = _MENTION_ALIASES.get(w.lower(), w.lower())
+    out = {w}
+    for suf in _MENTION_SUFFIXES:
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            base = w[:-len(suf)]
+            out.add(base)
+            if suf in ("ed", "ing") and len(base) > 3 and base[-1] == base[-2]:
+                out.add(base[:-1])
+    return out
+
+def _card_text(e):
+    """The prose a card shows: description, item bonus lines, upgrade names and
+    text, ability names and text, passives."""
+    parts = [e.get("desc") or ""] + list(e.get("bonuses") or []) + list(e.get("passives") or [])
+    for sub in list(e.get("upgrades") or []) + list(e.get("abilities") or []):
+        parts += [sub.get("name") or "", sub.get("desc") or ""]
+    text = "\n".join(p for p in parts if isinstance(p, str))
+    return re.sub(r"\[([^\]:]+)(?::[^\]]*)?\]", r"\1", text).replace("_", " ")   # [Frozen:ice] -> Frozen
+
+def _mentions(buff_name, text_stems, buff_word_stems=frozenset()):
+    """Every real word of the buff's name (3+ letters) matches a word of the text,
+    or one of them comes right before "buff": the game's own way of naming a buff
+    loosely (Amalgamate Slime: "Target loses the base slime buff" = Slime Growth)."""
+    words = [w for w in re.findall(r"[A-Za-z]+", buff_name) if len(w) >= 3]
+    return bool(words) and (all(_word_stems(w) & text_stems for w in words)
+                            or any(_word_stems(w) & buff_word_stems for w in words))
+
+def _keep_mentioned_effects(e):
+    """Drop the mention-only chips the card's text doesn't name; clear the flag."""
+    btips = e.get("btips") or {}
+    if e.get("effects"):
+        words = re.findall(r"[A-Za-z]+", _card_text(e))
+        stems, before_buff = set(), set()
+        for i, w in enumerate(words):
+            stems |= _word_stems(w)
+            if i + 1 < len(words) and words[i + 1].lower() in ("buff", "buffs"):
+                before_buff |= _word_stems(w)
+        e["effects"] = [n for n in e["effects"]
+                        if not (btips.get(n) or {}).get("_mention") or _mentions(n, stems, before_buff)]
+    for t in btips.values():
+        t.pop("_mention", None)
 
 class _Inert:
     """Stand-in for whatever a component hook touches: every attribute, call or
@@ -437,8 +499,10 @@ def granted_buff_stats(buffs, own=None):
     equipment". Curses and bonuses to `own` (the spell itself) are excluded, as
     in spell_stat_tags."""
     out = set()
-    for b, _info in buffs:
+    for b, info in buffs:
         if getattr(b, 'buff_type', None) == BUFF_TYPE_CURSE:
+            continue
+        if info and info[1].get("_mention"):    # only checked for, never applied
             continue
         out |= collect_bonus_stats(b, skip_spell=own)
     return out & STAT_KEYS_SET
@@ -1194,14 +1258,20 @@ def refs_for(instance, entry, self_name, buff_sink=None):
     for cls_, args in buff_hits.items():
         b = _instantiate_buff(cls_, args)        # built once: buff ctors may draw on the RNG
         info = _describe_buff_instance(b)
-        # The sink (Effects row, stat tagging) gets only what the card applies: not a
-        # buff it merely checks for (Mordred's `has_buff(Soulbound)`), and a buff it
-        # only puts on a unit it builds carries that unit's name as `on`, so the chip
-        # can say so (his transform gives Mordred, Unbound Clarity, not him).
-        if buff_sink is not None and b is not None and (cls_ in applied or cls_ in onto):
-            if info and cls_ not in applied:
-                info = (info[0], dict(info[1], on=sorted(onto[cls_])))
-            buff_sink.append((b, info))
+        # The sink feeds the Effects row and stat tagging. A buff the card only puts on
+        # a unit it builds carries that unit's name as `on`, so the chip can say so
+        # (his transform gives Mordred, Unbound Clarity, not him). A buff it merely
+        # checks for (Mordred's `has_buff(Soulbound)`, Cold Iron Heart's Fear
+        # immunity) is sunk flagged `_mention`: stat tagging ignores it, and the
+        # Effects row keeps it only if the card's own text names it (main()'s
+        # _keep_mentioned_effects), so the reader can look up what the text refers to.
+        if buff_sink is not None and b is not None:
+            if cls_ in applied:
+                buff_sink.append((b, info))
+            elif cls_ in onto:
+                buff_sink.append((b, (info[0], dict(info[1], on=sorted(onto[cls_]))) if info else None))
+            elif info:
+                buff_sink.append((b, (info[0], dict(info[1], _mention=True))))
         if not info:                             # can't describe it -> don't link it
             continue
         name, meta = info
@@ -1741,6 +1811,9 @@ def main():
         # keep their tooltips too.
         keep_buffs = {r[0] for r in kept if r[1] == 'buff'} | set(effects)
         return kept, {n: v for n, v in btips.items() if n in keep_buffs}
+    # Mention-only Effects chips survive only where the card's text names the buff.
+    for it in spells + equipment + components + list(UNITS.values()):
+        _keep_mentioned_effects(it)
     for it in spells + equipment + components:
         it['refs'], it['btips'] = finalize(it['name'], it['refs'], it.get('btips', {}),
                                            it.get('effects', ()))
