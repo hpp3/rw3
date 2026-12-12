@@ -507,6 +507,12 @@ def _unit_passives(u):
             out.append(txt)
     return out
 
+def _clarity_buff():
+    """{name, desc, color, stack?, type?} of the game's Clarity buff (StunImmune)."""
+    from Level import StunImmune
+    info = _describe_buff_instance(_construct_buff(StunImmune))
+    return dict(info[1], name=info[0]) if info else None
+
 def register_unit(u):
     """Extract + store a unit's stat sheet; return its name (or None if it has
     no real name — some abilities summon a nameless placeholder/prop unit, e.g.
@@ -544,6 +550,16 @@ def register_unit(u):
         "pool_summons": [],
         "icon": asset_filename(u.get_asset()),
     }
+    # The game's anti-stunlock flag (Unit.gets_clarity; Level.py apply_buff and
+    # Stun/Silence.on_unapplied). Not a buff, so neither Passives nor Effects would
+    # show it. Read AFTER set_default_resistances, which is what turns it on for
+    # every multi-tile unit; the Mordred forms set it themselves. The frontend
+    # writes the passive line (text + Clarity glossary from data.clarity_buff).
+    # Emitted only when true: share.py reuses the live picture only for a
+    # byte-identical entry, and an always-present key would make every unit
+    # differ from a dataset built before this field existed.
+    if getattr(u, 'gets_clarity', False):
+        sheet["clarity"] = True
     cols, rows = sheet_grid(sheet["icon"], getattr(u, 'radius', 0))
     sheet["cols"] = cols     # idle-animation frame count (last row)
     sheet["rows"] = rows
@@ -679,6 +695,22 @@ def _unit_name_of(o):
                     name = None
     _UNIT_NAME_CACHE[key] = name
     return name
+
+def _peek_unit_name(o):
+    """_unit_name_of without side effects: a cache hit answers as usual; otherwise
+    the answer is worked out with the RNG restored afterwards and NOT cached, so a
+    later first call happens exactly where it did before (the build is seeded and
+    later stats depend on the sequence)."""
+    if not (inspect.isclass(o) or inspect.isfunction(o)):
+        return None
+    if id(o) in _UNIT_NAME_CACHE:
+        return _UNIT_NAME_CACHE[id(o)]
+    st = random.getstate()
+    try:
+        return _unit_name_of(o)
+    finally:
+        _UNIT_NAME_CACHE.pop(id(o), None)
+        random.setstate(st)
 
 def _collect_idents(srcs):
     """Return (names, attrs): bare-name identifiers vs attribute accesses.
@@ -881,17 +913,90 @@ _MISSING = object()   # distinct-from-None sentinel for dict lookups
 # O(units × sources) reparse into one parse per distinct source. The cached tuple
 # is treated as read-only by callers (they only union/read it), so sharing is safe.
 _SRC_ANALYSIS = {}
+# Unit methods that take a buff CLASS only to look it up (or strip it), never to
+# apply it: `if self.owner.has_buff(Soulbound): return` is Mordred's transform
+# declining to fire, not Mordred applying Soulbound. Same for the class argument
+# of isinstance/issubclass.
+_BUFF_QUERY_METHODS = {'has_buff', 'get_buff', 'get_buff_stacks', 'remove_buffs'}
+_BUFF_QUERY_FUNCS = {'isinstance', 'issubclass'}
+
+def _query_arg_nodes(tree):
+    """ids of the ast.Name nodes that sit in a buff-query argument position."""
+    out = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr in _BUFF_QUERY_METHODS:
+            args = node.args[:1]
+        elif isinstance(f, ast.Name) and f.id in _BUFF_QUERY_FUNCS:
+            args = node.args[1:2]
+        else:
+            continue
+        for a in args:
+            for n in (a.elts if isinstance(a, ast.Tuple) else [a]):
+                if isinstance(n, ast.Name):
+                    out.add(id(n))
+    return out
+
+def _built_unit_apply_sites(tree):
+    """Buffs applied straight onto a unit this same function builds:
+        new_unit = self.spawner()              # or  = SnowQueenDethroned()
+        new_unit.apply_buff(StunImmune(), 3)
+    Mordred's transform hands his NEXT form 3 turns of Clarity; it never applies
+    Clarity to Mordred. Returns {id(buff ctor's Name node): spec}, spec being
+    ('call', factory identifier) or ('attr', attribute of self holding the
+    factory), resolved later against the module namespace / the live instance.
+    Only the plain shape above counts; a receiver bound more than once in the
+    function, or to anything else, is left alone (the buff stays a plain effect)."""
+    sites = {}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        binds = {}                               # local name -> spec, or None if ambiguous
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name):
+                v, spec = node.value, None
+                if isinstance(v, ast.Call) and not v.args and not v.keywords:
+                    if isinstance(v.func, ast.Name):
+                        spec = ('call', v.func.id)
+                    elif (isinstance(v.func, ast.Attribute) and isinstance(v.func.value, ast.Name)
+                          and v.func.value.id == 'self'):
+                        spec = ('attr', v.func.attr)
+                tgt = node.targets[0].id
+                binds[tgt] = spec if tgt not in binds else None
+        for node in ast.walk(fn):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == 'apply_buff' and node.args
+                    and isinstance(node.func.value, ast.Name)
+                    and isinstance(node.args[0], ast.Call)
+                    and isinstance(node.args[0].func, ast.Name)):
+                spec = binds.get(node.func.value.id)
+                if spec:
+                    sites[id(node.args[0].func)] = spec
+    return sites
+
 def _analyze_source(o):
-    """(names, attrs, buffs, units) referenced by one class/function's source:
+    """(names, attrs, buffs, units, applied, onto) referenced by one class/function's
+    source:
       names/attrs — bare-name vs attribute identifiers (for IDENT_MAP lookups)
-      buffs — {Buff subclass: literal ctor args or None}
+      buffs — {Buff subclass: literal ctor args or None}, EVERY mention, so prose
+              glossary links keep working and the (seeded) construction order of
+              refs_for is unchanged
       units — {unit display name: its factory}
+      applied — the buff classes mentioned anywhere other than a query position
+                (has_buff & co.) or a built-unit apply site; these are what the
+                card really applies
+      onto — {buff class: {spec}} for built-unit apply sites (see
+             _built_unit_apply_sites); a unit's resolved name is filled in by refs_for
     A pure function of the source + its module namespace, both fixed for a given
     object, so the result is cached and reused wherever this class is scanned."""
     cached = _SRC_ANALYSIS.get(o)
     if cached is not None:
         return cached
     names, attrs, buffs, units = set(), set(), {}, {}
+    applied, onto = set(), {}
     src, ns = _source_and_ns(o)
     tree = None
     if src is not None:
@@ -900,6 +1005,8 @@ def _analyze_source(o):
         except (SyntaxError, ValueError):
             tree = None
     if tree is not None:
+        queries = _query_arg_nodes(tree)
+        sites = _built_unit_apply_sites(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 c = ns.get(node.func.id)         # capture literal ctor args for buffs
@@ -912,13 +1019,23 @@ def _analyze_source(o):
                 c = ns.get(node.id)
                 if inspect.isclass(c) and issubclass(c, BuffBase):
                     buffs.setdefault(c, None)
+                    if id(node) in sites:
+                        onto.setdefault(c, set()).add(sites[id(node)])
+                    elif id(node) not in queries:
+                        applied.add(c)
                 else:
                     un = _unit_name_of(c)
                     if un:
                         units.setdefault(un, c)
             elif isinstance(node, ast.Attribute):
                 attrs.add(node.attr)
-    _SRC_ANALYSIS[o] = (names, attrs, buffs, units)
+        # A ('call', name) spec names a unit factory in this module; resolve it now,
+        # after the walk, so _unit_name_of only ever answers from its cache here
+        # (the walk already visited that Name) and the RNG sequence is untouched.
+        for c, specs in onto.items():
+            onto[c] = {(('unit', _unit_name_of(ns.get(s[1]))) if s[0] == 'call' else s)
+                       for s in specs}
+    _SRC_ANALYSIS[o] = (names, attrs, buffs, units, applied, onto)
     return _SRC_ANALYSIS[o]
 
 def _scan_objects(instance, entry):
@@ -984,7 +1101,7 @@ def pools_referenced(instance, entry):
     pool list (e.g. `WIZARDS`). Reuses the cached per-source analysis, so cheap."""
     hits = set()
     for o in _scan_objects(instance, entry):
-        names, attrs, _b, _u = _analyze_source(o)
+        names, attrs = _analyze_source(o)[:2]
         for ident in names | attrs:
             if ident in POOL_IDENTS:
                 hits.add(POOL_IDENTS[ident])
@@ -1007,8 +1124,13 @@ def refs_for(instance, entry, self_name, buff_sink=None):
     names, attrs = set(), set()
     buff_hits = {}                               # Buff subclass -> literal args tuple or None
     unit_hits = {}                               # unit display name -> its factory
+    applied = set()                              # buff classes the card really applies
+    onto = {}                                    # buff class -> {unit names it's applied to}
+    holders = [instance]
+    if isinstance(instance, Unit):
+        holders += list(getattr(instance, 'spells', None) or []) + list(getattr(instance, 'buffs', None) or [])
     for o in scan_objs:
-        n, a, b, u = _analyze_source(o)
+        n, a, b, u, ap, on = _analyze_source(o)
         names |= n
         attrs |= a
         for c, lits in b.items():
@@ -1017,6 +1139,18 @@ def refs_for(instance, entry, self_name, buff_sink=None):
                 buff_hits[c] = lits              # first/literal call wins over a bare mention
         for un, fac in u.items():
             unit_hits.setdefault(un, fac)
+        applied |= ap
+        for c, specs in on.items():
+            for kind, val in specs:
+                if kind == 'attr':               # self.<val>() — read the factory off the instance
+                    facs = [getattr(h, val, None) for h in holders
+                            if isinstance(type(h), type) and o in type(h).__mro__]
+                    names_ = {_peek_unit_name(f) for f in facs}
+                    val = names_.pop() if len(names_) == 1 else None
+                if val:
+                    onto.setdefault(c, set()).add(val)
+                else:
+                    applied.add(c)               # can't name the unit: keep it a plain effect
     # Also read what each ability *instance* applies/summons straight off the
     # object. This survives construction the AST never sees: a buff hidden in a
     # delegated factory (`spell.buff` — the Aether Spider Queen), or a unit built
@@ -1029,6 +1163,7 @@ def refs_for(instance, entry, self_name, buff_sink=None):
             b = b if inspect.isclass(b) else (type(b) if isinstance(b, BuffBase) else None)
             if b is not None and issubclass(b, BuffBase):
                 buff_hits.setdefault(b, None)
+                applied.add(b)
             sf = getattr(sp, 'spawn_func', None)
             if callable(sf):
                 un = _unit_name_of(sf)
@@ -1059,7 +1194,13 @@ def refs_for(instance, entry, self_name, buff_sink=None):
     for cls_, args in buff_hits.items():
         b = _instantiate_buff(cls_, args)        # built once: buff ctors may draw on the RNG
         info = _describe_buff_instance(b)
-        if buff_sink is not None and b is not None:
+        # The sink (Effects row, stat tagging) gets only what the card applies: not a
+        # buff it merely checks for (Mordred's `has_buff(Soulbound)`), and a buff it
+        # only puts on a unit it builds carries that unit's name as `on`, so the chip
+        # can say so (his transform gives Mordred, Unbound Clarity, not him).
+        if buff_sink is not None and b is not None and (cls_ in applied or cls_ in onto):
+            if info and cls_ not in applied:
+                info = (info[0], dict(info[1], on=sorted(onto[cls_])))
             buff_sink.append((b, info))
         if not info:                             # can't describe it -> don't link it
             continue
@@ -1630,6 +1771,9 @@ def main():
         # Shipped rather than reimplemented in app.js so the mapping can't drift
         # out of sync when a patch retunes the curve.
         "spawn_bands": {str(d): list(get_spawn_min_max(d)) for d in range(1, LAST_LEVEL + 1)},
+        # The buff gets_clarity hands out (Level.StunImmune), for the glossary link
+        # in the passive line the frontend writes for units with "clarity".
+        "clarity_buff": _clarity_buff(),
         "tags": extract_tags(),
         "colors": tooltip_colors,
         "slots": list(SLOT_NAMES.values()),

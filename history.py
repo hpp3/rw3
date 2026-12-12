@@ -234,9 +234,16 @@ def record_changes(hist, branch_id, date, old_data, new_data):
         shared = set(old) & set(new)
         if not shared:
             continue
+        # A field no entry of the old dataset carried at all is the extractor
+        # learning to emit something, not the game changing (ARCHITECTURE §18):
+        # leave it out of this diff. From the next build on it is compared as usual.
+        known = {k for e in old.values() if isinstance(e, dict) for k in e}
         diffs = {}
         for name in shared:
-            d = diff_entry(old[name], new[name])
+            nw = new[name]
+            if isinstance(nw, dict):
+                nw = {k: v for k, v in nw.items() if k in known}
+            d = diff_entry(old[name], nw)
             if d:
                 diffs[name] = d
         if not diffs:

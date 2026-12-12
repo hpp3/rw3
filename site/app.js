@@ -147,6 +147,20 @@ function injectSpriteKeyframes() {
   st.textContent = css;
   document.head.appendChild(st);
 }
+// The game's anti-stunlock rule for units with gets_clarity (every multi-tile unit,
+// the Mordred forms, the wizard): not a buff, so the game lists it nowhere. Worded
+// from Level.py — apply_buff refuses a stun while stunned / a silence while
+// silenced, and Stun/Silence.on_unapplied grant 1 turn of Clarity (StunImmune).
+// Older datasets carry neither field, and then there's simply no line.
+function clarityPassive(u, linked) {
+  if (!u.clarity) return '';
+  const t = DATA.clarity_buff;
+  const word = linked && t
+    ? `<span class="xref" data-k="buff" ${buffDataAttrs(t.name, t)} tabindex="0">${esc(t.name)}</span>`
+    : `<span class="mk" style="font-weight:600">Clarity</span>`;
+  return `<div class="upass">${renderMarkup("Can't be [stunned] while already stunned, or [silenced] while already silenced. When either ends, gains ")}${word} for 1 turn</div>`;
+}
+
 function renderUnitSheet(name) {
   const u = UNITS[name];
   if (!u) return `<div class="unit-sheet"><div class="uname">${esc(name)}</div><div class="udesc">No stat sheet available.</div></div>`;
@@ -165,7 +179,8 @@ function renderUnitSheet(name) {
     if (a.quick_cast) bits.push('quick');
     return `<div class="uab"><span class="uabn">${esc(a.name)}</span>${bits.length ? ` <span class="ubits">${bits.join(' · ')}</span>` : ''}${a.desc ? `<div class="udesc">${renderMarkup(a.desc)}</div>` : ''}</div>`;
   }).join('');
-  const passives = u.passives.map(p => `<div class="upass">${renderMarkup(p)}</div>`).join('');
+  const passives = u.passives.map(p => `<div class="upass">${renderMarkup(p)}</div>`).join('')
+    + clarityPassive(u, false);
   return `<div class="unit-sheet">
     <div class="uhead">
       ${unitSprite(u, 'uicon-sprite')}
@@ -345,9 +360,11 @@ function renderUpgradeSheet(spellName, upgradeName) {
 // The description + color are resolved per reference site (the actual class and
 // args the source applies) and embedded on each link, so RegenBuff(1) vs
 // RegenBuff(10) each show their own value. renderBuffSheet reads them off the node.
-// t = the btips entry: {desc, color, stack?, type?, up?, stack_up?}. stack/type are
-// the game's own labels (Buff.get_stacking_label / get_buff_type_label), absent for
-// passives and item effects — the game shows neither for those.
+// t = the btips entry: {desc, color, stack?, type?, up?, stack_up?, on?}. stack/type
+// are the game's own labels (Buff.get_stacking_label / get_buff_type_label), absent
+// for passives and item effects — the game shows neither for those. `on` = the units
+// it's applied to when the card only gives it to a unit its code builds (Mordred's
+// transform gives Mordred, Unbound Clarity) rather than to itself or its targets.
 function renderBuffSheet(name, t) {
   const col = t.color ? rgb(t.color) : '#fff';
   const badge = t.type ? t.type.toLowerCase() : 'buff';
@@ -357,6 +374,7 @@ function renderBuffSheet(name, t) {
         (t.stack_up || []).map(([up, lbl]) => `<div class="muted">${esc(up)}: ${esc(lbl)}</div>`).join('')}</div>`
     : '';
   const up = t.up ? `<div class="buff-stack muted">Requires ${esc(t.up)}</div>` : '';
+  const on = (t.on || []).length ? `<div class="buff-stack">Applied to ${esc(t.on.join(', '))}</div>` : '';
   return `<div class="unit-sheet buff-sheet">
     <div class="uhead">
       <div class="uhmeta">
@@ -364,7 +382,7 @@ function renderBuffSheet(name, t) {
         <div class="card-meta"><span class="badge">${esc(badge)}</span></div>
       </div>
     </div>
-    ${t.desc ? `<div class="udesc">${renderMarkup(t.desc)}</div>` : ''}${stack}${up}
+    ${t.desc ? `<div class="udesc">${renderMarkup(t.desc)}</div>` : ''}${on}${stack}${up}
   </div>`;
 }
 // The btips entry, embedded on each buff link/chip so every reference site shows the
@@ -378,6 +396,7 @@ function buffDataAttrs(name, t) {
   if (t.type) a += ` data-type="${esc(t.type)}"`;
   if (t.up) a += ` data-up="${esc(t.up)}"`;
   if (t.stack_up) a += ` data-stack-up="${esc(JSON.stringify(t.stack_up))}"`;
+  if (t.on) a += ` data-on="${esc(JSON.stringify(t.on))}"`;
   return a;
 }
 function buffSheetFromNode(node) {
@@ -387,18 +406,22 @@ function buffSheetFromNode(node) {
     color: d.color ? d.color.split(',').map(Number) : null,
     stack: d.stack, type: d.type, up: d.up,
     stack_up: d.stackUp ? JSON.parse(d.stackUp) : null,
+    on: d.on ? JSON.parse(d.on) : null,
   });
 }
 // Every buff/debuff the card applies (extract.py card_effects). Most never appear by
 // name in the card's text ("blinds", "poisons"), so this row is where they show up.
 // Chips are .xref buff nodes, so hover/tap-to-toggle comes from the existing wiring.
+// A buff the card only gives to a unit it builds names that unit on the chip itself
+// ("Clarity → Mordred, Unbound"): bare, it reads as Mordred having Clarity.
 function effectsRow(effects, btips) {
   if (!effects || !effects.length) return '';
   const chips = effects.map(n => {
     const t = (btips || {})[n] || {};
     // No color set: white, as the game's Buff.get_tooltip_color falls back to.
     const dot = `<i class="buff-dot" style="background:${t.color ? rgb(t.color) : '#fff'}"></i>`;
-    return `<span class="xref buff-chip" data-k="buff" ${buffDataAttrs(n, t)} tabindex="0">${dot}${esc(n)}</span>`;
+    const on = (t.on || []).length ? ` <span class="buff-on">→ ${esc(t.on.join(', '))}</span>` : '';
+    return `<span class="xref buff-chip" data-k="buff" ${buffDataAttrs(n, t)} tabindex="0">${dot}${esc(n)}${on}</span>`;
   });
   return `<div class="summon-row effects-row"><span class="section-label">Effects</span><div class="summon-chips">${chips.join('')}</div></div>`;
 }
@@ -1540,7 +1563,8 @@ function monsterCard(u) {
   const resists = Object.entries(u.resists).sort((a, b) => b[1] - a[1])
     .map(([t, v]) => `<span class="ures" style="color:${TAGCOLOR[t] || 'var(--muted)'}">${v}% ${esc(t)}</span>`).join('');
   const abilities = u.abilities.map(a => renderAbility(a, u.refs, u.btips)).join('');
-  const passives = u.passives.map(p => `<div class="upass">${linkify(renderMarkup(p), u.refs, u.btips)}</div>`).join('');
+  const passives = u.passives.map(p => `<div class="upass">${linkify(renderMarkup(p), u.refs, u.btips)}</div>`).join('')
+    + clarityPassive(u, true);
   const diff = unitDifficulty(u);
   const depths = difficultyDepths(diff);
   const diffBadge = diff
@@ -1704,7 +1728,7 @@ function renderMonsters() {
     if (q) {
       const hay = stripMarkup(u.name + ' ' + u.tags.join(' ') + ' '
         + u.abilities.map(a => a.name + ' ' + (a.desc || '')).join(' ') + ' '
-        + u.passives.join(' ')).toLowerCase();
+        + u.passives.join(' ') + (u.clarity ? ' clarity' : '')).toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;

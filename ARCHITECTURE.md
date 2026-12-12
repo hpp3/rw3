@@ -295,6 +295,31 @@ element)* uses three independent signals, so we never fall back to a blanket exc
    dropped from its refs — otherwise "Poison Sting gains …" would self-link "Poison" on the Poison
    Sting card (the same shape as the Vampire Hunter's "Silvered Weapons" own-buff exclusion above).
 
+**Effects row (`card_effects`) = what the card *applies*, not every buff it names.** It is fed by
+`refs_for`'s `buff_sink`, and a buff class mentioned only as the argument of a lookup
+(`has_buff`, `get_buff`, `get_buff_stacks`, `remove_buffs`, or the class of an
+`isinstance`/`issubclass`) is kept out of the sink: `if self.owner.has_buff(Soulbound): return` in
+Mordred's `ForcedRespawn` (and the shared `RespawnAs`) is the transform declining to fire, and once
+gave a dozen bosses and respawners a false Soulbound chip. Items that grant immunity or consume a
+status (Cold Iron Heart's Fear, Shatter's Frozen) dropped out the same way. Those mentions still
+produce `refs`/`btips`, so prose like "[Poisoned] enemies take…" keeps its glossary link, and every
+mentioned buff is still constructed in the same order (the build is seeded; skipping a construction
+would shift later RNG-dependent stats). A class counts as applied if *any* scanned source applies it.
+
+A buff applied straight onto a unit the same function builds (`new_unit = self.spawner()` or
+`u = GoldDrake()`, then `u.apply_buff(X(...))`) is sunk with `on: [unit name]`, and the chip shows it
+("Clarity → Mordred, Unbound": the transform gives his next form 3 turns of Clarity; a summon
+spell's upgrade buff goes on the summon). `self.<attr>` factories are read off the live instance
+with `_peek_unit_name`, which restores the RNG and leaves `_unit_name_of`'s cache as it was. Any
+other receiver shape leaves the buff a plain effect.
+
+**`clarity` (units).** `Unit.gets_clarity` is the game's anti-stunlock rule: a stun can't land
+while already stunned nor a silence while silenced (`Unit.apply_buff`), and when one ends the unit
+gets 1 turn of Clarity (`Stun`/`Silence.on_unapplied`). It isn't a buff, so the game lists it
+nowhere. `register_unit` reads it after `set_default_resistances` (which switches it on for every
+multi-tile unit); the frontend writes the passive line (`clarityPassive`), linking Clarity through
+the top-level `clarity_buff`.
+
 ---
 
 ## 7. Crafting: whole-component commitment, and why there are two algorithms
@@ -606,6 +631,8 @@ overwrite** — `extract.py` reads it just before writing, so no snapshot has to
 consequences: a rebuild with no game change records nothing (the file it read is identical), and
 change-tracking can only compare *consecutive* builds. `python history.py changes <branch> <rev>`
 records a diff against a committed revision instead, for catching up a build that predates this.
+
+A field that **no** entry of the old dataset carried is skipped too: that is the extractor learning to emit something new (`clarity`), not a patch. It is compared normally from the next build on.
 
 Diffing skips `DERIVED` fields (`id`, `refs`, `btips`, `mod_stats`, …) — an id shuffle or a new
 cross-ref is not a balance change. Lists of named dicts (upgrades, abilities) are matched **by

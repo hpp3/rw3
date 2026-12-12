@@ -624,6 +624,8 @@ body.shotmode .shot-frame{width:428px;padding:14px;background:var(--bg)}
 .xref.buff-chip[data-type="Debuff"]{border-color:#5a3b4a}
 .xref.buff-chip:hover,.xref.buff-chip:focus{border-color:var(--accent2);color:#fff;outline:none}
 .buff-dot{width:7px;height:7px;border-radius:50%;flex:none}
+/* Effects chip for a buff the card gives a unit it builds (Clarity on Mordred, Unbound). */
+.buff-chip .buff-on{font-weight:600;color:var(--muted)}
 .buff-sheet .buff-stack{font-size:11px;color:#c2ccdd;margin-top:5px;line-height:1.35}
 .buff-sheet .buff-stack .muted,.buff-sheet .buff-stack.muted{color:var(--muted)}
 /* A pool summon ("Any Wizard") — links to the Monsters-tab filter, not one unit. */
